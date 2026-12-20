@@ -18,6 +18,8 @@ from cura.PrinterOutput.Models.PrintJobOutputModel import PrintJobOutputModel
 
 from cura.PrinterOutput.GenericOutputController import GenericOutputController
 
+from .RepetierWebSocket import RepetierWebSocket
+
 from PyQt6.QtNetwork import QHttpMultiPart, QHttpPart, QNetworkRequest, QNetworkAccessManager
 from PyQt6.QtNetwork import QNetworkReply, QSslConfiguration, QSslSocket, QNetworkCookieJar, QNetworkCookie
 from PyQt6.QtCore import QUrl, QTimer, pyqtSignal, pyqtProperty, pyqtSlot, QCoreApplication
@@ -206,6 +208,26 @@ class RepetierOutputDevice(NetworkedPrinterOutputDevice):
         self._plugin_data = {} #type: Dict[str, Any]
 
         self._output_controller = GenericOutputController(self)
+
+        # Websocket: live state, temperature and job events plus commands. Uploads stay on HTTP.
+        self._ws = RepetierWebSocket(self)
+        self._ws.configure(
+            host = self._address, port = self._port, path = self._path,
+            secure = self._protocol == "https",
+            login = basic_auth_username, password = basic_auth_password,
+            user_agent = self._user_agent,
+        )
+        self._ws.connected.connect(self._onWebSocketConnected)
+        self._ws.disconnected.connect(self._onWebSocketDisconnected)
+        self._ws.errorOccurred.connect(self._onWebSocketError)
+        self._ws.authenticationFailed.connect(self._onWebSocketAuthFailed)
+        self._ws.eventReceived.connect(self._onWebSocketEvent)
+
+        # listPrinter poll for job progress while the socket is open.
+        self._job_timer = QTimer()
+        self._job_timer.setInterval(2000)
+        self._job_timer.setSingleShot(False)
+        self._job_timer.timeout.connect(self._requestJobInfo)
         
     def getProperties(self) -> Dict[bytes, bytes]:
         return self._properties
@@ -227,6 +249,7 @@ class RepetierOutputDevice(NetworkedPrinterOutputDevice):
     #  Set the API key of this Repetier instance
     def setApiKey(self, api_key: str) -> None:
         self._api_key = api_key.encode()
+        self._ws.setApiKey(api_key)
 
     #  Name of the instance (as returned from the zeroConf properties)
     @pyqtProperty(str, constant=True)
@@ -304,14 +327,10 @@ class RepetierOutputDevice(NetworkedPrinterOutputDevice):
         return self._show_camera
 
     def _update(self) -> None:
-        # Request 'general' printer data
-        self.get("stateList", self._onRequestFinished)
-        # Request print_job data
-        self.get("listPrinter", self._onRequestFinished)
-        # Request print_job data
-        #self.get("getPrinterConfig", self._onRequestFinished)
-
-
+        # Kept for API compatibility with NetworkedPrinterOutputDevice; status now comes from the
+        # websocket (events plus a light listPrinter poll while connected).
+        if self._ws.isReady():
+            self._requestJobInfo()
 
     def close(self) -> None:
         self.setConnectionState(cast(ConnectionState, UnifiedConnectionState.Closed))
@@ -320,6 +339,8 @@ class RepetierOutputDevice(NetworkedPrinterOutputDevice):
         if self._error_message:
             self._error_message.hide()
         self._update_timer.stop()
+        self._job_timer.stop()
+        self._ws.close()
 
     def requestWrite(self, nodes: List["SceneNode"], file_name: Optional[str] = None, limit_mimetypes: bool = False, file_handler: Optional["FileHandler"] = None, **kwargs: str) -> None:
         self.writeStarted.emit(self)
@@ -341,27 +362,19 @@ class RepetierOutputDevice(NetworkedPrinterOutputDevice):
         if self._manager:
             disableCookies(self._manager)
 
-    ##  Start requesting data from the instance
+    ##  Open the websocket to the instance; state and events flow in from there.
     def connect(self) -> None:
         if self._connection_state in (UnifiedConnectionState.Connecting, UnifiedConnectionState.Connected):
-            # Already (re)connecting; the running poll timer picks up a changed API key on its own.
             return
 
-        self._createNetworkManager()
+        self._createNetworkManager()  # still used for uploads
 
         self.setConnectionState(cast(ConnectionState, UnifiedConnectionState.Connecting))
-        self._update()  # Manually trigger the first update, as we don't want to wait a few secs before it starts.
-        Logger.log("d", "Connection with instance %s with url %s started", self._repetier_id, self._base_url)
-        self._update_timer.start()
-
-        self._last_response_time = None
         self._setAcceptsCommands(False)
         self.setConnectionText(i18n_catalog.i18nc("@info:status", "Connecting to Repetier on {0}").format(self._base_url))
-
-        ## Request 'settings' dump
-        self.get("getPrinterConfig", self._onRequestFinished)
-        self._settings_reply = self._manager.get(self._createEmptyRequest("getPrinterConfig"))
-        self._settings_reply = self._manager.get(self._createEmptyRequest("stateList"))
+        Logger.log("d", "Opening websocket to instance %s at %s", self._repetier_id, self._base_url)
+        self._ws.setApiKey(self._api_key.decode("utf-8", "ignore"))
+        self._ws.open()
 
     ##  Stop requesting data from the instance
     def disconnect(self) -> None:
@@ -568,21 +581,28 @@ class RepetierOutputDevice(NetworkedPrinterOutputDevice):
 
     # Send gcode commands that are queued in quick succession as a single batch
     def _sendQueuedGcode(self) -> None:
-        if self._queued_gcode_commands:
-            for gcode in self._queued_gcode_commands:
-                self._sendCommandToApi("send", "&data={\"cmd\":\"" + gcode + "\"}")
-                Logger.log("d", "Sent gcode command to Repetier instance: %s", gcode)
-            self._queued_gcode_commands = []
+        commands, self._queued_gcode_commands = self._queued_gcode_commands, []
+        for gcode in commands:
+            if not self._ws.send("send", {"cmd": gcode}, self._repetier_id):
+                self._sendCommandToApi("send", "&data=" + json.dumps({"cmd": gcode}))
+            Logger.log("d", "Sent gcode command to Repetier instance: %s", gcode)
 
     def _sendJobCommand(self, command: str) -> None:
-        #Logger.log("d", "sendJobCommand: %s", command)
-        if (command=="pause"):
-            self._sendCommandToApi("send", "&data={\"cmd\":\"@pause\"}")
-        if (command=="start"):
-            self._manager.get(self._createEmptyRequest("continueJob"))
-        if (command=="cancel"):
-            self._manager.get(self._createEmptyRequest("stopJob"))
-        #Logger.log("d", "Sent job command to Repetier instance: %s %s" % (command,self.jobState))
+        if command == "pause":
+            action, data = "send", {"cmd": "@pause"}
+        elif command == "start":
+            action, data = "continueJob", {}
+        elif command == "cancel":
+            action, data = "stopJob", {}
+        else:
+            return
+        if self._ws.send(action, data, self._repetier_id, lambda _reply: self._requestJobInfo()):
+            return
+        # Socket not ready: fall back to the REST form of the same websocket command.
+        if action == "send":
+            self._sendCommandToApi("send", "&data=" + json.dumps(data))
+        else:
+            self._manager.get(self._createEmptyRequest(action))
 
     def _sendCommandToApi(self, end_point, commands):        
         command_request = QNetworkRequest(QUrl(self._api_url + "?a=" + end_point))
@@ -599,341 +619,280 @@ class RepetierOutputDevice(NetworkedPrinterOutputDevice):
         self._command_reply = self._manager.post(command_request, data.encode())
 
         #  Handler for all requests that have finished.
-    def _onRequestFinished(self, reply: QNetworkReply) -> None:
+    # ------------------------------------------------------------------ websocket connection
+
+    def _onWebSocketConnected(self) -> None:
+        Logger.log("d", "Repetier websocket ready for %s", self._repetier_id)
+        if not self._printers:
+            self._createPrinterList()
+        self._setAcceptsCommands(True)
+        self.setConnectionState(cast(ConnectionState, UnifiedConnectionState.Connected))
+        self.setConnectionText(i18n_catalog.i18nc("@info:status", "Connected to Repetier on {0}").format(self._repetier_id))
+        # Full snapshot once; afterwards temperatures and state arrive as events.
+        self._ws.send("getPrinterConfig", {"printer": self._repetier_id}, self._repetier_id, self._onPrinterConfigReply)
+        self._ws.send("stateList", {"includeHistory": False}, self._repetier_id, self._onStateListReply)
+        self._requestJobInfo()
+        self._job_timer.start()
+
+    def _onWebSocketDisconnected(self) -> None:
+        self._job_timer.stop()
+        self._setAcceptsCommands(False)
+        if self._connection_state != UnifiedConnectionState.Closed:
+            self.setConnectionState(cast(ConnectionState, UnifiedConnectionState.Connecting))
+            self.setConnectionText(i18n_catalog.i18nc("@info:status", "Reconnecting to Repetier on {0}").format(self._base_url))
+        if self._printers:
+            self._printers[0].updateState("offline")
+
+    def _onWebSocketError(self, message: str) -> None:
+        if not self._ws.isReady() and self._connection_state != UnifiedConnectionState.Closed:
+            self.setConnectionText(i18n_catalog.i18nc("@info:status", "Repetier on {0} is not reachable: {1}").format(self._base_url, message))
+
+    def _onWebSocketAuthFailed(self, message: str) -> None:
+        self._job_timer.stop()
+        self._setAcceptsCommands(False)
+        if self._printers:
+            self._printers[0].updateState("offline")
+        self.setConnectionState(cast(ConnectionState, UnifiedConnectionState.Error))
+        self.setConnectionText(i18n_catalog.i18nc("@info:status", "Repetier on {0} does not allow access to print").format(self._repetier_id))
+
+    def _onWebSocketEvent(self, event: str, printer: str, data: Any) -> None:
+        if printer and printer != self._repetier_id:
+            # Events for other printers on the same server. printerListChanged carries every
+            # printer and is sent without a slug, so it is handled below.
+            return
+        if event == "temp":
+            self._applyTemperatureEvent(data)
+        elif event == "state":
+            self._applyPrinterState(data)
+        elif event == "config":
+            self._applyPrinterConfig(data)
+        elif event == "printerListChanged":
+            self._applyListPrinter(data)
+        elif event in ("jobStarted", "jobFinished", "jobKilled", "jobsChanged", "printqueueChanged"):
+            self._requestJobInfo()
+
+    def _requestJobInfo(self) -> None:
+        # Job progress has no dedicated event, so poll listPrinter over the open socket. This is
+        # one small websocket frame instead of two HTTP requests every 2 seconds.
+        self._ws.send("listPrinter", {}, self._repetier_id, self._applyListPrinter)
+
+    # ------------------------------------------------------------------ websocket replies
+
+    def _onStateListReply(self, data: Any) -> None:
+        if isinstance(data, dict) and not data.get("permissionDenied") and self._repetier_id in data:
+            self._applyPrinterState(data[self._repetier_id])
+
+    def _onPrinterConfigReply(self, data: Any) -> None:
+        if isinstance(data, dict) and not data.get("permissionDenied"):
+            self._applyPrinterConfig(data)
+
+    # ------------------------------------------------------------------ state parsing (shared)
+
+    ##  Apply one printer's state object (a stateList entry or the payload of a "state" event).
+    def _applyPrinterState(self, state: Any) -> None:
+        if not isinstance(state, dict):
+            return
+        if not self._printers:
+            self._createPrinterList()
+        num_extruders = state.get("numExtruder")
+        if isinstance(num_extruders, int) and num_extruders > 0 and num_extruders != self._number_of_extruders:
+            self._number_of_extruders = num_extruders
+            self._createPrinterList()
+        if isinstance(num_extruders, int) and num_extruders > 0:
+            self._number_of_extruders_set = True
+        printer = self._printers[0]
+
+        extruders = state.get("extruder")
+        for index, extruder_model in enumerate(printer.extruders):
+            if isinstance(extruders, list) and index < len(extruders) and isinstance(extruders[index], dict):
+                self._setHotend(extruder_model, extruders[index].get("tempRead"), extruders[index].get("tempSet"))
+            elif extruders is None:
+                extruder_model.updateTargetHotendTemperature(0)
+                extruder_model.updateHotendTemperature(0)
+
+        bed = state.get("heatedBed")
+        if not isinstance(bed, dict):
+            beds = state.get("heatedBeds")
+            bed = beds[0] if isinstance(beds, list) and beds and isinstance(beds[0], dict) else None
+        if bed is not None:
+            self._setBed(printer, bed.get("tempRead"), bed.get("tempSet"))
+        else:
+            printer.updateBedTemperature(-1)
+            printer.updateTargetBedTemperature(0)
+
+    ##  "temp" event: {"id": n, "T": measured, "S": set, "O": output, "t": timestamp}.
+    #   Repetier numbers extruders from 0, heated beds from 1000 and chambers from 2000.
+    def _applyTemperatureEvent(self, data: Any) -> None:
+        if not isinstance(data, dict) or not self._printers:
+            return
+        sensor = data.get("id")
+        if not isinstance(sensor, int):
+            return
+        printer = self._printers[0]
+        if 0 <= sensor < 1000:
+            if sensor < len(printer.extruders):
+                self._setHotend(printer.extruders[sensor], data.get("T"), data.get("S"))
+        elif sensor == 1000:
+            self._setBed(printer, data.get("T"), data.get("S"))
+
+    @staticmethod
+    def _setHotend(extruder_model, measured: Any, target: Any) -> None:
+        if isinstance(target, (int, float)):
+            extruder_model.updateTargetHotendTemperature(round(target, 2))
+        if isinstance(measured, (int, float)):
+            extruder_model.updateHotendTemperature(round(measured, 2))
+
+    @staticmethod
+    def _setBed(printer, measured: Any, target: Any) -> None:
+        printer.updateBedTemperature(round(measured, 2) if isinstance(measured, (int, float)) else -1)
+        printer.updateTargetBedTemperature(round(target, 2) if isinstance(target, (int, float)) else 0)
+
+    ##  Apply the listPrinter reply / printerListChanged payload: online state and job progress.
+    def _applyListPrinter(self, data: Any) -> None:
+        if not isinstance(data, list):
+            return
+        entry = next((p for p in data if isinstance(p, dict) and p.get("slug") == self._repetier_id), None)
+        if entry is None:
+            return
+        if not self._printers:
+            self._createPrinterList()
+        printer = self._printers[0]
+
+        job_name = entry.get("job", "none")
+        has_job = bool(job_name) and job_name != "none"
+        if entry.get("online", 1) == 0 or entry.get("active") is False:
+            printer_state = "offline"
+        elif has_job:
+            printer_state = "paused" if entry.get("paused") else "printing"
+        else:
+            printer_state = "idle"
+        printer.updateState(printer_state)
+
+        if not has_job:
+            if printer.activePrintJob is not None:
+                printer.updateActivePrintJob(None)
+            return
+
+        print_job = printer.activePrintJob
+        if print_job is None or print_job.name != job_name:
+            print_job = PrintJobOutputModel(output_controller = self._output_controller)
+            print_job.updateName(job_name)
+            printer.updateActivePrintJob(print_job)
+        print_job.updateState(printer_state)
+
+        progress = entry.get("done", 0) or 0
+        total = entry.get("printTime", 0) or 0
+        elapsed = entry.get("printedTimeComp", 0) or 0
+        if total:
+            print_job.updateTimeTotal(int(total))
+        if elapsed:
+            print_job.updateTimeElapsed(int(elapsed))
+        elif total and progress:
+            print_job.updateTimeElapsed(int(total * progress / 100))
+
+    ##  Apply getPrinterConfig / "config" event data: SD card support and webcam URL.
+    def _applyPrinterConfig(self, json_data: Any) -> None:
+        if not isinstance(json_data, dict):
+            return
         global_container_stack = CuraApplication.getInstance().getGlobalContainerStack()
         if not global_container_stack:
             return
-#        if reply.error() == QNetworkReply.TimeoutError:
-        if reply.error() == QNetworkReplyNetworkErrors.TimeoutError:
-            Logger.log("w", "Received a timeout on a request to the instance")
-            self._connection_state_before_timeout = self._connection_state
-            self.setConnectionState(cast(ConnectionState, UnifiedConnectionState.Error))
-            self.setConnectionText(i18n_catalog.i18nc("@info:status", "Repetier Connection to printer failed"))
-            return
+        if "general" in json_data and "sdcard" in json_data["general"]:
+            self._sd_supported = json_data["general"]["sdcard"]
 
-#        if self._connection_state_before_timeout and reply.error() == QNetworkReply.NoError:
-        if self._connection_state_before_timeout and reply.error() == QNetworkReplyNetworkErrors.NoError:
-            #  There was a timeout, but we got a correct answer again.
-            if self._last_response_time:
-                Logger.log("d", "We got a response from the instance after %s of silence", time() - self._last_response_time)
-            self.setConnectionState(self._connection_state_before_timeout)
-            self._connection_state_before_timeout = None
+        if "webcam" in json_data and "dynamicUrl" in json_data["webcam"]:
+            Logger.log("d", "RepetierOutputDevice: Detected Repetier 89.X")
+            self._camera_shares_proxy = False
+            Logger.log("d", "RepetierOutputDevice: Checking streamurl")                        
+            stream_url = json_data["webcam"]["dynamicUrl"]
+            if not stream_url: #empty string or None
+                self._camera_url = ""
+            else:
+                stream_url = stream_url.replace("127.0.0.1",self._address)
+            if not stream_url: #empty string or None
+                self._camera_url = ""
+            elif stream_url[:4].lower() == "http": # absolute uri                        Logger.log("d", "RepetierOutputDevice: stream_url: %s",stream_url)
+                self._camera_url=stream_url
+            elif stream_url[:2] == "//": # protocol-relative
+                self._camera_url = "%s:%s" % (self._protocol, stream_url)
+            elif stream_url[:1] == ":": # domain-relative (on another port)
+                self._camera_url = "%s://%s%s" % (self._protocol, self._address, stream_url)
+            elif stream_url[:1] == "/": # domain-relative (on same port)
+                self._camera_url = "%s://%s:%d%s" % (self._protocol, self._address, self._port, stream_url)
+                self._camera_shares_proxy = True
+            else:
+                Logger.log("w", "Unusable stream url received: %s", stream_url)
+                self._camera_url = ""
+            if parseBool(global_container_stack.getMetaDataEntry("repetier_webcamflip_y", False)):
+                self._camera_mirror = True
+            else:
+                self._camera_mirror = False
+            if parseBool(global_container_stack.getMetaDataEntry("repetier_webcamflip_x", False)):
+                self._camera_rotation = 180
+                self._camera_mirror = True
+            if parseBool(global_container_stack.getMetaDataEntry("repetier_webcamrot_90", False)):
+                self._camera_rotation = 90
+            if parseBool(global_container_stack.getMetaDataEntry("repetier_webcamrot_180", False)):
+                self._camera_rotation = 180
+            if parseBool(global_container_stack.getMetaDataEntry("repetier_webcamrot_270", False)):
+                self._camera_rotation = 270
+            Logger.log("d", "Set Repetier camera url to %s", self._camera_url)
+            self.cameraUrlChanged.emit()
+            self._camera_mirror = False
+            #self.cameraOrientationChanged.emit()
+        if "webcams" in json_data:
+            Logger.log("d", "RepetierOutputDevice: Detected Repetier 90.X")
+            if len(json_data["webcams"])>0:
+                if "dynamicUrl" in json_data["webcams"][0]:
+                    self._camera_shares_proxy = False
+                    Logger.log("d", "RepetierOutputDevice: Checking streamurl")                        
+                    stream_url = json_data["webcams"][0]["dynamicUrl"].replace("127.0.0.1",self._address)
+                    if not stream_url: #empty string or None
+                        self._camera_url = ""
+                    elif stream_url[:4].lower() == "http": # absolute uri                        Logger.log("d", "RepetierOutputDevice: stream_url: %s",stream_url)
+                        self._camera_url=stream_url
+                    elif stream_url[:2] == "//": # protocol-relative
+                        self._camera_url = "%s:%s" % (self._protocol, stream_url)
+                    elif stream_url[:1] == ":": # domain-relative (on another port)
+                        self._camera_url = "%s://%s%s" % (self._protocol, self._address, stream_url)
+                    elif stream_url[:1] == "/": # domain-relative (on same port)
+                        self._camera_url = "%s://%s:%d%s" % (self._protocol, self._address, self._port, stream_url)
+                        self._camera_shares_proxy = True
+                    else:
+                        Logger.log("w", "Unusable stream url received: %s", stream_url)
+                        self._camera_url = ""
+                    Logger.log("d", "Set Repetier camera url to %s", self._camera_url)
+                    if parseBool(global_container_stack.getMetaDataEntry("repetier_webcamflip_y", False)):
+                        self._camera_mirror = True
+                    else:
+                        self._camera_mirror = False
+                    if parseBool(global_container_stack.getMetaDataEntry("repetier_webcamflip_x", False)):
+                        self._camera_rotation = 180
+                        self._camera_mirror = True
+                    if parseBool(global_container_stack.getMetaDataEntry("repetier_webcamrot_90", False)):
+                        self._camera_rotation = 90
+                    if parseBool(global_container_stack.getMetaDataEntry("repetier_webcamrot_180", False)):
+                        self._camera_rotation = 180
+                    if parseBool(global_container_stack.getMetaDataEntry("repetier_webcamrot_270", False)):
+                        self._camera_rotation = 270                                
+                    self.cameraUrlChanged.emit()
 
-#        if reply.error() == QNetworkReply.NoError:
-        if reply.error() == QNetworkReplyNetworkErrors.NoError:
-            self._last_response_time = time()
+    # ------------------------------------------------------------------ HTTP replies
 
-#        http_status_code = reply.attribute(QNetworkRequest.HttpStatusCodeAttribute)
+    ##  Only uploads (and fallback commands while the socket is down) still use HTTP; their
+    #   replies arrive here. Status data comes from the websocket.
+    def _onRequestFinished(self, reply: QNetworkReply) -> None:
         http_status_code = reply.attribute(QNetworkRequestAttributes.HttpStatusCodeAttribute)
         if not http_status_code:
-            self.setConnectionText(i18n_catalog.i18nc("@info:status", "Repetier Connection recevied no data"))
+            Logger.log("w", "No HTTP reply from Repetier for %s (error %s)", reply.url().toString(), reply.error())
             return
-
-        error_handled = False
-#        if reply.operation() == QNetworkAccessManager.GetOperation:
-        if reply.operation() == QNetworkAccessManagerOperations.GetOperation:
-            Logger.log("d", "reply.url() = %s", reply.url().toString())
-            if self._isAccessDenied(reply, http_status_code):
-                # Repetier-Server 2.x rejects a key with HTTP 203, or with HTTP 200 and
-                # {"permissionDenied": true}, so neither looks like an error by status alone.
-                Logger.log("w", "Repetier denied the API key for %s (HTTP %s)", reply.url().toString(), http_status_code)
-                if self._printers:
-                    printer = self._printers[0]
-                    printer.updateState("offline")
-                    if printer.activePrintJob:
-                        printer.activePrintJob.updateState("offline")
-                self._setAcceptsCommands(False)
-                self.setConnectionState(cast(ConnectionState, UnifiedConnectionState.Error))
-                self.setConnectionText(i18n_catalog.i18nc("@info:status", "Repetier on {0} does not allow access to print").format(self._repetier_id))
-                return
-            if self._api_prefix + "?a=stateList" in reply.url().toString():  # Status update from /printer.
-                if not self._printers:
-                    self._createPrinterList()
-                printer = self._printers[0]
-                printer_state = "idle"
-                if http_status_code == 200:
-                    if not self.acceptsCommands:
-                        self._setAcceptsCommands(True)
-                        self.setConnectionText(i18n_catalog.i18nc("@info:status", "Connected to Repetier on {0}").format(self._repetier_id))
-
-                    if self._connection_state != UnifiedConnectionState.Connected:
-                        self.setConnectionState(cast(ConnectionState, UnifiedConnectionState.Connected))
-                    try:
-                        json_data = json.loads(bytes(reply.readAll()).decode("utf-8"))
-                    except json.decoder.JSONDecodeError:
-                        Logger.log("w", "Received invalid JSON from Repetier instance.1")
-                        json_data = {}
-                    #if "temperature" in json_data:
-                    try:                        
-                        if self._repetier_id in json_data:
-                            Logger.log("d", "stateList JSON: %s",json_data[self._repetier_id])
-                            if "numExtruder" in json_data[self._repetier_id]:
-                                self._number_of_extruders = 0
-                                printer_state = "idle"
-                                #while "tool%d" % self._num_extruders in json_data["temperature"]:
-                                self._number_of_extruders=json_data[self._repetier_id]["numExtruder"]
-                                if self._number_of_extruders > 1:
-                                    # Recreate list of printers to match the new _number_of_extruders
-                                     self._createPrinterList()
-                                     printer = self._printers[0]
-
-                                if self._number_of_extruders > 0:
-                                    self._number_of_extruders_set = True
-          
-                                # Check for hotend temperatures
-                                for index in range(0, self._number_of_extruders):
-                                    extruder = printer.extruders[index]
-                                    if "extruder" in json_data[self._repetier_id]:                            
-                                        hotend_temperatures = json_data[self._repetier_id]["extruder"]
-                                        #Logger.log("d", "target end temp %s", hotend_temperatures[index]["tempSet"])
-                                        #Logger.log("d", "target end temp %s", hotend_temperatures[index]["tempRead"])
-                                        extruder.updateTargetHotendTemperature(round(hotend_temperatures[index]["tempSet"],2))
-                                        extruder.updateHotendTemperature(round(hotend_temperatures[index]["tempRead"],2))
-                                    else:
-                                        extruder.updateTargetHotendTemperature(0)
-                                        extruder.updateHotendTemperature(0)
-                            #Logger.log("d", "json_data %s", json_data[self._key])
-                            if "heatedBed" in json_data[self._repetier_id]:
-                                bed_temperatures = json_data[self._repetier_id]["heatedBed"]
-                                actual_temperature = bed_temperatures["tempRead"] if bed_temperatures["tempRead"] is not None else -1
-                                printer.updateBedTemperature(round(actual_temperature,2))
-                                target_temperature = bed_temperatures["tempSet"] if bed_temperatures["tempSet"] is not None else -1                                    
-                                printer.updateTargetBedTemperature(round(target_temperature,2))
-                                #Logger.log("d", "target bed temp %s", target_temperature)
-                                #Logger.log("d", "actual bed temp %s", actual_temperature)
-                            else:
-                                if "heatedBeds" in json_data[self._repetier_id]:
-                                    bed_temperatures = json_data[self._repetier_id]["heatedBeds"][0]
-                                    actual_temperature = bed_temperatures["tempRead"] if bed_temperatures["tempRead"] is not None else -1
-                                    printer.updateBedTemperature(round(actual_temperature,2))
-                                    target_temperature = bed_temperatures["tempSet"] if bed_temperatures["tempSet"] is not None else -1                                    
-                                    printer.updateTargetBedTemperature(round(target_temperature,2))
-                                    #Logger.log("d", "target bed temp %s", target_temperature)
-                                    #Logger.log("d", "actual bed temp %s", actual_temperature)
-                                else:
-                                    printer.updateBedTemperature(-1)
-                                    printer.updateTargetBedTemperature(0)
-                                    printer.updateState(printer_state)
-                    except:
-                        Logger.log("w", "Received invalid JSON from Repetier instance.2")
-                        json_data = {}
-                        if printer.activePrintJob:
-                            printer.activePrintJob.updateState("offline")
-                        self.setConnectionText(i18n_catalog.i18nc("@info:status", "Repetier on {0} configuration is invalid").format(self._repetier_id))
-
-                elif http_status_code == 401:
-                    printer.updateState("offline")
-                    if printer.activePrintJob:
-                        printer.activePrintJob.updateState("offline")
-                    self.setConnectionState(cast(ConnectionState, UnifiedConnectionState.Error))
-                    self.setConnectionText(i18n_catalog.i18nc("@info:status", "Repetier on {0} does not allow access to print").format(self._repetier_id))
-                    error_handled = True
-                elif http_status_code == 409:
-                    if self._connection_state == ConnectionState.Connecting:
-                        self.setConnectionState(cast(ConnectionState, UnifiedConnectionState.Connected))
-                    printer.updateState("offline")
-                    if printer.activePrintJob:
-                        printer.activePrintJob.updateState("offline")
-                    self.setConnectionText(i18n_catalog.i18nc("@info:status", "The printer connected to Repetier on {0} is not operational").format(self._repetier_id))
-                    error_handled = True
-                else:
-                    printer.updateState("offline")
-                    if printer.activePrintJob:
-                        printer.activePrintJob.updateState("offline")
-                    Logger.log("w", "Received an unexpected returncode: %d", http_status_code)
-
-            elif self._api_prefix + "?a=listPrinter" in reply.url().toString():  # Status update from /job:
-                if not self._printers:
-                    return
-                    #self._createPrinterList()
-
-                printer = self._printers[0]
-
-                if http_status_code == 200:
-                    try:
-                        json_data = json.loads(bytes(reply.readAll()).decode("utf-8"))
-                    except json.decoder.JSONDecodeError:
-                        Logger.log("w", "Received invalid JSON from Repetier instance.")
-                        json_data = {}
-                    try:
-                        if self._printerindex(json_data,self._repetier_id)>-1:
-                            Logger.log("d", "listPrinter JSON: %s",json_data[self._printerindex(json_data,self._repetier_id)])
-                            print_job_state = "idle"
-                            printer.updateState("idle")
-                            Logger.log("d","JSON Dump: %s",json_data[self._printerindex(json_data,self._repetier_id)])
-                            if printer.activePrintJob is None:
-                                print_job = PrintJobOutputModel(output_controller=self._output_controller)
-                                printer.updateActivePrintJob(print_job)
-                            else:
-                                print_job = printer.activePrintJob
-                            if "job" in json_data[self._printerindex(json_data,self._repetier_id)]:                                    
-                                if json_data[self._printerindex(json_data,self._repetier_id)]["job"] != "none":
-                                    print_job.updateName(json_data[self._printerindex(json_data,self._repetier_id)]["job"])
-                                    print_job_state = "printing"
-                                if json_data[self._printerindex(json_data,self._repetier_id)]["job"] == "none":                                
-                                    print_job_state = "idle"
-                                    printer.updateState("idle")
-                                    print_job = PrintJobOutputModel(output_controller=self._output_controller)
-                                    printer.updateActivePrintJob(print_job)
-                            if "paused" in json_data[self._printerindex(json_data,self._repetier_id)]:
-                                if json_data[self._printerindex(json_data,self._repetier_id)]["paused"] != False:
-                                    print_job_state = "paused"                                                                
-                            print_job.updateState(print_job_state)                                
-                            if "done" in json_data[self._printerindex(json_data,self._repetier_id)]:
-                                progress = json_data[self._printerindex(json_data,self._repetier_id)]["done"]
-                            if "start" in json_data[self._printerindex(json_data,self._repetier_id)]:
-                                if json_data[self._printerindex(json_data,self._repetier_id)]["start"]:
-                                    if json_data[self._printerindex(json_data,self._repetier_id)]["printTime"]:
-                                        print_job.updateTimeTotal(json_data[self._printerindex(json_data,self._repetier_id)]["printTime"])
-                                    if json_data[self._printerindex(json_data,self._repetier_id)]["printedTimeComp"]:
-                                        print_job.updateTimeElapsed(json_data[self._printerindex(json_data,self._repetier_id)]["printedTimeComp"])
-                                    elif progress > 0:
-                                        print_job.updateTimeTotal(json_data[self._printerindex(json_data,self._repetier_id)]["printTime"] * (progress / 100))
-                                    else:
-                                        print_job.updateTimeTotal(0)
-                                else:
-                                    print_job.updateTimeElapsed(0)
-                                    print_job.updateTimeTotal(0)
-                                print_job.updateName(json_data[self._printerindex(json_data,self._repetier_id)]["job"])
-                    except:
-                        if printer.activePrintJob is not None:
-                             printer.activePrintJob.updateState("offline")
-                        self.setConnectionText(i18n_catalog.i18nc("@info:status", "Repetier on {0} configuration is invalid").format(self._repetier_id))
-                else:
-                    if printer.activePrintJob is not None:
-                        printer.activePrintJob.updateState("offline")
-                    self.setConnectionText(i18n_catalog.i18nc("@info:status", "Repetier on {0} bad response").format(self._repetier_id))
-            elif self._api_prefix + "?a=getPrinterConfig" in reply.url().toString():  # Repetier settings dump from /settings:                
-                if http_status_code == 200:
-                    try:
-                        json_data = json.loads(bytes(reply.readAll()).decode("utf-8"))
-                    except json.decoder.JSONDecodeError:
-                        Logger.log("w", "Received invalid JSON from Repetier instance.")
-                        json_data = {}
-
-                    if "general" in json_data and "sdcard" in json_data["general"]:
-                        self._sd_supported = json_data["general"]["sdcard"]
-
-                    if "webcam" in json_data and "dynamicUrl" in json_data["webcam"]:
-                        Logger.log("d", "RepetierOutputDevice: Detected Repetier 89.X")
-                        self._camera_shares_proxy = False
-                        Logger.log("d", "RepetierOutputDevice: Checking streamurl")                        
-                        stream_url = json_data["webcam"]["dynamicUrl"]
-                        if not stream_url: #empty string or None
-                            self._camera_url = ""
-                        else:
-                            stream_url = stream_url.replace("127.0.0.1",self._address)
-                        if not stream_url: #empty string or None
-                            self._camera_url = ""
-                        elif stream_url[:4].lower() == "http": # absolute uri                        Logger.log("d", "RepetierOutputDevice: stream_url: %s",stream_url)
-                            self._camera_url=stream_url
-                        elif stream_url[:2] == "//": # protocol-relative
-                            self._camera_url = "%s:%s" % (self._protocol, stream_url)
-                        elif stream_url[:1] == ":": # domain-relative (on another port)
-                            self._camera_url = "%s://%s%s" % (self._protocol, self._address, stream_url)
-                        elif stream_url[:1] == "/": # domain-relative (on same port)
-                            self._camera_url = "%s://%s:%d%s" % (self._protocol, self._address, self._port, stream_url)
-                            self._camera_shares_proxy = True
-                        else:
-                            Logger.log("w", "Unusable stream url received: %s", stream_url)
-                            self._camera_url = ""
-                        if parseBool(global_container_stack.getMetaDataEntry("repetier_webcamflip_y", False)):
-                            self._camera_mirror = True
-                        else:
-                            self._camera_mirror = False
-                        if parseBool(global_container_stack.getMetaDataEntry("repetier_webcamflip_x", False)):
-                            self._camera_rotation = 180
-                            self._camera_mirror = True
-                        if parseBool(global_container_stack.getMetaDataEntry("repetier_webcamrot_90", False)):
-                            self._camera_rotation = 90
-                        if parseBool(global_container_stack.getMetaDataEntry("repetier_webcamrot_180", False)):
-                            self._camera_rotation = 180
-                        if parseBool(global_container_stack.getMetaDataEntry("repetier_webcamrot_270", False)):
-                            self._camera_rotation = 270
-                        Logger.log("d", "Set Repetier camera url to %s", self._camera_url)
-                        self.cameraUrlChanged.emit()
-                        self._camera_mirror = False
-                        #self.cameraOrientationChanged.emit()
-                    if "webcams" in json_data:
-                        Logger.log("d", "RepetierOutputDevice: Detected Repetier 90.X")
-                        if len(json_data["webcams"])>0:
-                            if "dynamicUrl" in json_data["webcams"][0]:
-                                self._camera_shares_proxy = False
-                                Logger.log("d", "RepetierOutputDevice: Checking streamurl")                        
-                                stream_url = json_data["webcams"][0]["dynamicUrl"].replace("127.0.0.1",self._address)
-                                if not stream_url: #empty string or None
-                                    self._camera_url = ""
-                                elif stream_url[:4].lower() == "http": # absolute uri                        Logger.log("d", "RepetierOutputDevice: stream_url: %s",stream_url)
-                                    self._camera_url=stream_url
-                                elif stream_url[:2] == "//": # protocol-relative
-                                    self._camera_url = "%s:%s" % (self._protocol, stream_url)
-                                elif stream_url[:1] == ":": # domain-relative (on another port)
-                                    self._camera_url = "%s://%s%s" % (self._protocol, self._address, stream_url)
-                                elif stream_url[:1] == "/": # domain-relative (on same port)
-                                    self._camera_url = "%s://%s:%d%s" % (self._protocol, self._address, self._port, stream_url)
-                                    self._camera_shares_proxy = True
-                                else:
-                                    Logger.log("w", "Unusable stream url received: %s", stream_url)
-                                    self._camera_url = ""
-                                Logger.log("d", "Set Repetier camera url to %s", self._camera_url)
-                                if parseBool(global_container_stack.getMetaDataEntry("repetier_webcamflip_y", False)):
-                                    self._camera_mirror = True
-                                else:
-                                    self._camera_mirror = False
-                                if parseBool(global_container_stack.getMetaDataEntry("repetier_webcamflip_x", False)):
-                                    self._camera_rotation = 180
-                                    self._camera_mirror = True
-                                if parseBool(global_container_stack.getMetaDataEntry("repetier_webcamrot_90", False)):
-                                    self._camera_rotation = 90
-                                if parseBool(global_container_stack.getMetaDataEntry("repetier_webcamrot_180", False)):
-                                    self._camera_rotation = 180
-                                if parseBool(global_container_stack.getMetaDataEntry("repetier_webcamrot_270", False)):
-                                    self._camera_rotation = 270                                
-                                self.cameraUrlChanged.emit()
-        elif reply.operation() == QNetworkAccessManager.PostOperation:
-            if self._api_prefix + "?a=listModels" in reply.url().toString():  # Result from /files command:
-                if http_status_code == 201:
-                    Logger.log("d", "Resource created on Repetier instance: %s", reply.header(QNetworkRequest.LocationHeader).toString())
-                else:
-                    pass  # TODO: Handle errors
-
-                reply.uploadProgress.disconnect(self._onUploadProgress)
-                if self._progress_message:
-                    self._progress_message.hide()
-                global_container_stack = Application.getInstance().getGlobalContainerStack()
-                if self._forced_queue or not self._auto_print:
-                    location = reply.header(QNetworkRequest.LocationHeader)
-                    if location:
-                        file_name = QUrl(reply.header(QNetworkRequest.LocationHeader).toString()).fileName()
-                        message = Message(i18n_catalog.i18nc("@info:status", "Saved to Repetier as {0}").format(file_name))
-                    else:
-                        message = Message(i18n_catalog.i18nc("@info:status", "Saved to Repetier"))
-                    message.addAction("open_browser", i18n_catalog.i18nc("@action:button", "Open Repetier..."), "globe",
-                                        i18n_catalog.i18nc("@info:tooltip", "Open the Repetier web interface"))
-                    message.actionTriggered.connect(self._openRepetierPrint)
-                    message.show()
-
-            elif self._api_prefix + "?a=send" in reply.url().toString():  # Result from /job command:
-                if http_status_code == 204:
-                    Logger.log("d", "Repetier command accepted")
-                else:
-                    pass  # TODO: Handle errors
-
-
-        else:
-            Logger.log("d", "RepetierOutputDevice got an unhandled operation %s", reply.operation())
-
-        if not error_handled and http_status_code >= 400:
-            # Received an error reply
-            error_string = bytes(reply.readAll()).decode("utf-8")
-            if not error_string:
-                error_string = reply.attribute(QNetworkRequest.HttpReasonPhraseAttribute)
-            if self._error_message:
-                self._error_message.hide()
-            #self._error_message = Message(i18n_catalog.i18nc("@info:status", "Repetier returned an error: {0}.").format(error_string))
-            self._error_message = Message(error_string, title=i18n_catalog.i18nc("@label", "Repetier error"))
-            self._error_message.show()
+        if self._isAccessDenied(reply, http_status_code) or http_status_code == 401:
+            self._showErrorMessage(i18n_catalog.i18nc("@info:error", "Repetier refused the request with the configured API key."))
             return
+        if http_status_code >= 400:
+            error_string = bytes(reply.readAll()).decode("utf-8", "replace") or str(reply.attribute(QNetworkRequestAttributes.HttpReasonPhraseAttribute))
+            self._showErrorMessage(error_string)
+
     def _onUploadProgress(self, bytes_sent: int, bytes_total: int) -> None:
         if not self._progress_message:
             return
