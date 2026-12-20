@@ -1,5 +1,52 @@
 # Changelog
 
+### v5.4 - Repetier-Server 2.x API keys and multi-printer setup
+
+Tested with Repetier-Server Pro 2.0.3 and Cura 5.14.1.
+
+- **A second printer on the same server would not accept a valid API key.** Repetier-Server 2.x
+  sets an anonymous `session` cookie on every reply, even a plain `printer/info`. Qt's default
+  cookie jar sent it back on later requests, and the server then judged them by that
+  not-logged-in session instead of the API key, answering HTTP 203 ("requires a user session
+  with adequate permissions"). The first printer could be set up because there was no cookie
+  yet; any later printer, or "Get Printers", picked one up. Both the Connect Repetier dialog and
+  `RepetierOutputDevice` now use a cookie jar that never stores or sends cookies
+  (`NoCookieJar` / `disableCookies()`), so the server only sees the API key.
+- **Rejected keys were not recognised.** Repetier-Server 2.x rejects a key with HTTP 203, or with
+  HTTP 200 and `{"permissionDenied": true}`, not with 401.
+  - The dialog treated a 200 as "key accepted" even when permission was denied, and showed a
+    generic failure for 203. Both now read "The API key is not valid".
+  - In monitoring, a denied key showed the printer as "Connected" with no data. The printer is
+    now offline with "Repetier on … does not allow access to print".
+  - Uploads with a denied key now report "You are not allowed to upload files to Repetier with
+    the configured API key" instead of appearing to succeed. A new
+    `RepetierOutputDevice._isAccessDenied()` uses `peek()`, so the reply body stays readable for
+    the normal handlers.
+- **One failing printer blocked the API key check for every other printer.** The dialog's
+  `_instance_in_error` flag was set on an error and never cleared, so after one printer failed,
+  every later check showed "Repetier is not available". `testApiKey()` now clears it, and a
+  wrong key (401/203) no longer sets it.
+- **Late replies overwrote the current result.** All printers share one dialog and network
+  manager, and `getPrinterConfig` replies were not matched to the check in progress. A slow
+  answer from a previously tested (often offline) printer could replace the result for the
+  printer being configured. The dialog now remembers the URL of the current check and ignores
+  any other reply. It forgets the old URL before aborting a check, so the cancelled reply is not
+  reported as a connection error.
+- **A key check against an unreachable server hung for about 30 seconds**, then either popped up
+  a modal "Connection Timeout" box or failed silently. Meanwhile the dialog showed the
+  misleading "Repetier printer name hasn't been selected…" message. A common cause is "Use HTTPS"
+  being ticked for a server that only speaks HTTP on port 3344. Now:
+  - the check times out after 10 seconds (`setTransferTimeout`), with no popup;
+  - while it runs, the dialog shows "Checking the API key with Repetier…";
+  - if it fails, the dialog says "Repetier is not available" and suggests checking the address,
+    the port and that "Use HTTPS" matches the server.
+- **The Edit dialog's Printer drop-down showed the previously edited instance's printer.** The
+  dialog wrote the printer slug into `editText`, which a non-editable ComboBox ignores, and Save
+  read the same ignored value, so the wrong printer could be stored. Opening Edit now selects the
+  edited instance's own printer (`selectPrinter()`), adding it to the list if "Get Printers" has
+  not been clicked yet. Add starts with nothing selected. Save stores the drop-down's actual
+  selection. The old `currentIndex` binding that fought the selection was removed.
+
 ### v5.3 - API key changes and instance name collisions (Mick Mifsud)
 
 - **Changing an API key required deleting and recreating the connection.** The "Connect" button
