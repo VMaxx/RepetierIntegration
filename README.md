@@ -1,5 +1,5 @@
 # RepetierIntegration
-# Version 5.2
+# Version 5.4
 Mick Mifsud
 
 ### 🛠️ Bugfixed by Claude — connection setup now works as expected
