@@ -1,51 +1,76 @@
 # Changelog
 
-### v5.4 - Repetier-Server 2.x API keys and multi-printer setup
+### v6.0 - WebSocket edition
 
-Tested with Repetier-Server Pro 2.0.3 and Cura 5.14.1.
+This version is a separate plugin, "Repetier Integration (WebSocket)", installed in its own
+`RepetierWebSocket` folder. It shares printer settings with the HTTP plugin (v5.x), but only one
+of the two should be installed at a time. Tested with Repetier-Server Pro 2.0.3 and Cura 5.14.1.
+
+#### Changed
+
+- **Monitoring uses Repetier-Server's websocket API instead of HTTP polling.** The plugin opens
+  one websocket per connected printer (`/socket/?apikey=...`), takes a single `stateList` and
+  `getPrinterConfig` snapshot, and then updates from server events:
+  - `temp`: hotend and bed temperatures, about once a second per sensor. Hotends are ids 0, 1, …;
+    the heated bed is id 1000.
+  - `state` and `config`: printer state and configuration changes (webcam URL, SD card).
+  - `jobStarted`, `jobFinished`, `jobKilled`, `jobsChanged`, `printqueueChanged`,
+    `printerListChanged`: refresh the job immediately instead of at the next poll.
+
+  Job progress has no event, so `listPrinter` is still requested every 2 seconds, but over the
+  open socket. Before, each 2-second poll was two HTTP requests, each authenticated again.
+- **Commands go over the websocket:** G-code (`send`), pause (`@pause`), resume (`continueJob`)
+  and stop (`stopJob`). The HTTP REST form is used as a fallback while the socket is down.
+- **Printer state:** a printer that is offline or deactivated in Repetier-Server now shows as
+  "offline" in Cura instead of "idle".
+
+#### Added
+
+- **A built-in websocket client.** Cura bundles neither QtWebSockets nor a Python websocket
+  library, so the plugin includes a small RFC 6455 client:
+  - `RepetierWebSocketProtocol.py`: handshake, framing and the Repetier JSON envelope. Plain
+    Python with no Qt, so it can be tested outside Cura.
+  - `RepetierWebSocket.py`: the Qt wrapper on `QTcpSocket`/`QSslSocket`. It sends a `ping` every
+    second (the server drops silent sockets), reconnects with back-off, and matches replies to
+    requests by `callback_id`.
+- **Login fallback:** if the server still asks for a login (`loginRequired` event), the plugin
+  logs in with the user name and password from "Show security options (advanced)". The password
+  is sent as `MD5(session + MD5(login + password))`, as the Repetier API specifies.
+- **Status texts:** "Reconnecting to Repetier on …" while the socket is re-established, and
+  "Repetier on … is not reachable: …" with the socket's error.
+- **Test tools:**
+  - `tools/test_protocol.py`: unit tests for the websocket code.
+  - `tools/ws_probe.py`: connects to a live server, optionally with an API key that is read
+    without echo and never printed, and prints the replies and events it receives.
+- `WEBSOCKET.md`: how the websocket edition is put together.
+
+#### Unchanged
+
+- G-code upload stays HTTP multipart, because Repetier-Server only accepts uploads over HTTP.
+- The webcam MJPEG stream and the API key check in the Connect Repetier dialog are unchanged.
+
+#### Fixed (also in the HTTP plugin)
 
 - **A second printer on the same server would not accept a valid API key.** Repetier-Server 2.x
-  sets an anonymous `session` cookie on every reply, even a plain `printer/info`. Qt's default
-  cookie jar sent it back on later requests, and the server then judged them by that
-  not-logged-in session instead of the API key, answering HTTP 203 ("requires a user session
-  with adequate permissions"). The first printer could be set up because there was no cookie
-  yet; any later printer, or "Get Printers", picked one up. Both the Connect Repetier dialog and
-  `RepetierOutputDevice` now use a cookie jar that never stores or sends cookies
-  (`NoCookieJar` / `disableCookies()`), so the server only sees the API key.
+  sets an anonymous `session` cookie on every reply. Qt sent it back on later requests, and the
+  server judged them by that not-logged-in session instead of the API key, answering HTTP 203.
+  The first printer could be set up because there was no cookie yet. The plugin no longer stores
+  or sends cookies, so the server only sees the API key.
 - **Rejected keys were not recognised.** Repetier-Server 2.x rejects a key with HTTP 203, or with
-  HTTP 200 and `{"permissionDenied": true}`, not with 401.
-  - The dialog treated a 200 as "key accepted" even when permission was denied, and showed a
-    generic failure for 203. Both now read "The API key is not valid".
-  - In monitoring, a denied key showed the printer as "Connected" with no data. The printer is
-    now offline with "Repetier on … does not allow access to print".
-  - Uploads with a denied key now report "You are not allowed to upload files to Repetier with
-    the configured API key" instead of appearing to succeed. A new
-    `RepetierOutputDevice._isAccessDenied()` uses `peek()`, so the reply body stays readable for
-    the normal handlers.
+  HTTP 200 and `{"permissionDenied": true}`, not with 401. The dialog now says "The API key is
+  not valid". During printing and monitoring, the printer shows offline with "does not allow
+  access to print" instead of a false "Connected", and uploads report the refusal.
 - **One failing printer blocked the API key check for every other printer.** The dialog's
-  `_instance_in_error` flag was set on an error and never cleared, so after one printer failed,
-  every later check showed "Repetier is not available". `testApiKey()` now clears it, and a
-  wrong key (401/203) no longer sets it.
-- **Late replies overwrote the current result.** All printers share one dialog and network
-  manager, and `getPrinterConfig` replies were not matched to the check in progress. A slow
-  answer from a previously tested (often offline) printer could replace the result for the
-  printer being configured. The dialog now remembers the URL of the current check and ignores
-  any other reply. It forgets the old URL before aborting a check, so the cancelled reply is not
-  reported as a connection error.
-- **A key check against an unreachable server hung for about 30 seconds**, then either popped up
-  a modal "Connection Timeout" box or failed silently. Meanwhile the dialog showed the
-  misleading "Repetier printer name hasn't been selected…" message. A common cause is "Use HTTPS"
-  being ticked for a server that only speaks HTTP on port 3344. Now:
-  - the check times out after 10 seconds (`setTransferTimeout`), with no popup;
-  - while it runs, the dialog shows "Checking the API key with Repetier…";
-  - if it fails, the dialog says "Repetier is not available" and suggests checking the address,
-    the port and that "Use HTTPS" matches the server.
-- **The Edit dialog's Printer drop-down showed the previously edited instance's printer.** The
-  dialog wrote the printer slug into `editText`, which a non-editable ComboBox ignores, and Save
-  read the same ignored value, so the wrong printer could be stored. Opening Edit now selects the
-  edited instance's own printer (`selectPrinter()`), adding it to the list if "Get Printers" has
-  not been clicked yet. Add starts with nothing selected. Save stores the drop-down's actual
-  selection. The old `currentIndex` binding that fought the selection was removed.
+  "Repetier is not available" flag was never cleared after an error.
+- **Late replies overwrote the current result.** A slow reply from a previously tested printer
+  could replace the result for the printer being configured; such replies are now ignored.
+- **A key check against an unreachable server hung for about 30 seconds** and showed the
+  misleading "printer name hasn't been selected" message, or a blocking "Connection Timeout" box.
+  The check now times out after 10 seconds. While it runs, the dialog says "Checking the API key
+  with Repetier…"; if it fails, the dialog suggests checking the address, port and that
+  "Use HTTPS" matches the server.
+- **The Edit dialog's Printer drop-down showed the previously edited instance's printer**, and
+  Save could store that wrong printer. It now selects the edited instance's own printer.
 
 ### v5.3 - API key changes and instance name collisions (Mick Mifsud)
 
