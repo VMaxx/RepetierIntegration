@@ -19,7 +19,7 @@ from cura.PrinterOutput.Models.PrintJobOutputModel import PrintJobOutputModel
 from cura.PrinterOutput.GenericOutputController import GenericOutputController
 
 from PyQt6.QtNetwork import QHttpMultiPart, QHttpPart, QNetworkRequest, QNetworkAccessManager
-from PyQt6.QtNetwork import QNetworkReply, QSslConfiguration, QSslSocket
+from PyQt6.QtNetwork import QNetworkReply, QSslConfiguration, QSslSocket, QNetworkCookieJar, QNetworkCookie
 from PyQt6.QtCore import QUrl, QTimer, pyqtSignal, pyqtProperty, pyqtSlot, QCoreApplication
 from PyQt6.QtGui import QImage, QDesktopServices
 
@@ -62,6 +62,26 @@ class UnifiedConnectionState(IntEnum):
         Busy = ConnectionState.busy              # type: ignore
         Error = ConnectionState.error            # type: ignore
 #  Repetier connected (wifi / lan) printer using the Repetier API
+##  A cookie jar that never stores or sends cookies.
+#   Repetier-Server 2.x hands out an anonymous "session" cookie on every reply. Qt's default
+#   jar sends it back on later requests, and the server then judges the request by that
+#   not-logged-in session instead of the API key, answering HTTP 203 ("requires a user session
+#   with adequate permissions"). That is why the first printer could be set up but a second one
+#   was refused: by then the cookie from the first printer's traffic was being sent along.
+#   This plugin authenticates with the API key only, so it needs no cookies at all.
+class NoCookieJar(QNetworkCookieJar):
+    def cookiesForUrl(self, url: QUrl) -> List[QNetworkCookie]:
+        return []
+
+    def setCookiesFromUrl(self, cookie_list: List[QNetworkCookie], url: QUrl) -> bool:
+        return False
+
+
+def disableCookies(manager: QNetworkAccessManager) -> None:
+    jar = NoCookieJar()
+    manager.setCookieJar(jar)  # the manager takes ownership of the jar
+
+
 @signalemitter
 class RepetierOutputDevice(NetworkedPrinterOutputDevice):
     def __init__(
@@ -315,6 +335,11 @@ class RepetierOutputDevice(NetworkedPrinterOutputDevice):
             Logger.log("e", "There is no active printer to send the print")
             return			
         self.startPrint()
+
+    def _createNetworkManager(self) -> None:
+        super()._createNetworkManager()
+        if self._manager:
+            disableCookies(self._manager)
 
     ##  Start requesting data from the instance
     def connect(self) -> None:
@@ -608,6 +633,19 @@ class RepetierOutputDevice(NetworkedPrinterOutputDevice):
 #        if reply.operation() == QNetworkAccessManager.GetOperation:
         if reply.operation() == QNetworkAccessManagerOperations.GetOperation:
             Logger.log("d", "reply.url() = %s", reply.url().toString())
+            if self._isAccessDenied(reply, http_status_code):
+                # Repetier-Server 2.x rejects a key with HTTP 203, or with HTTP 200 and
+                # {"permissionDenied": true}, so neither looks like an error by status alone.
+                Logger.log("w", "Repetier denied the API key for %s (HTTP %s)", reply.url().toString(), http_status_code)
+                if self._printers:
+                    printer = self._printers[0]
+                    printer.updateState("offline")
+                    if printer.activePrintJob:
+                        printer.activePrintJob.updateState("offline")
+                self._setAcceptsCommands(False)
+                self.setConnectionState(cast(ConnectionState, UnifiedConnectionState.Error))
+                self.setConnectionText(i18n_catalog.i18nc("@info:status", "Repetier on {0} does not allow access to print").format(self._repetier_id))
+                return
             if self._api_prefix + "?a=stateList" in reply.url().toString():  # Status update from /printer.
                 if not self._printers:
                     self._createPrinterList()
@@ -919,6 +957,23 @@ class RepetierOutputDevice(NetworkedPrinterOutputDevice):
         else:
             self._progress_message.setProgress(0)
 
+    ##  Whether Repetier-Server rejected the API key. Besides 401 (older servers), 2.x answers
+    #   HTTP 203 or HTTP 200 with {"permissionDenied": true}. Uses peek() so the body stays
+    #   readable for the normal handlers.
+    def _isAccessDenied(self, reply: QNetworkReply, http_status_code: int) -> bool:
+        if http_status_code == 203:
+            return True
+        if http_status_code != 200:
+            return False
+        body = bytes(reply.peek(512))
+        if b"permissionDenied" not in body:
+            return False
+        try:
+            json_data = json.loads(bytes(reply.peek(reply.bytesAvailable())).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return False
+        return isinstance(json_data, dict) and bool(json_data.get("permissionDenied"))
+
     def _printerindex(self, jsonstr:str, repetier_id:str) -> int:
         count = 0
         rv=-1
@@ -939,7 +994,7 @@ class RepetierOutputDevice(NetworkedPrinterOutputDevice):
         http_status_code = reply.attribute(QNetworkRequestAttributes.HttpStatusCodeAttribute)
         Logger.log("d", "_onUploadFinished http_status_code=%d", http_status_code)		
         error_string = ""
-        if http_status_code == 401:
+        if http_status_code == 401 or self._isAccessDenied(reply, http_status_code):
             error_string = i18n_catalog.i18nc("@info:error", "You are not allowed to upload files to Repetier with the configured API key.")
 
         elif http_status_code == 409:

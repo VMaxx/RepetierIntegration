@@ -351,7 +351,11 @@ Cura.MachineAction
                         {
                             if(manager.instanceInError)
                             {
-                                return catalog.i18nc("@label", "Repetier is not available.")
+                                return catalog.i18nc("@label", "Repetier is not available. Check the address, port and that \"Use HTTPS\" matches the server (Repetier-Server uses plain HTTP on port 3344 by default).")
+                            }
+                            if(!manager.instanceResponded && lblRepID.text != "")
+                            {
+                                return catalog.i18nc("@label", "Checking the API key with Repetier...")
                             }
                             if(manager.instanceResponded)
                             {
@@ -673,8 +677,32 @@ Cura.MachineAction
         property alias pathText: pathField.text
         property alias userNameText: userNameField.text
         property alias passwordText: passwordField.text
-        property alias repidText: repid.editText
+        // The Repetier printer slug chosen in the (non-editable) Printer drop-down. It used to be
+        // an alias to repid.editText, which a non-editable ComboBox ignores, so the drop-down kept
+        // the previous dialog's selection and Save could store the wrong printer.
+        readonly property string repidText: (repid.currentIndex >= 0 && repid.currentIndex < comboPrinters.count) ? comboPrinters.get(repid.currentIndex).key : ""
         property alias selrepidText: repid.currentText
+
+        //  Select `key` in the Printer drop-down, adding it if the list (fetched with
+        //  "Get Printers") doesn't contain it yet, so editing an entry always shows its own printer.
+        function selectPrinter(key)
+        {
+            if (key == undefined || key == "")
+            {
+                repid.currentIndex = -1
+                return
+            }
+            for (var i = 0; i < comboPrinters.count; i++)
+            {
+                if (comboPrinters.get(i).key == key)
+                {
+                    repid.currentIndex = i
+                    return
+                }
+            }
+            comboPrinters.append({ label: key, key: key })
+            repid.currentIndex = comboPrinters.count - 1
+        }
 
         title: catalog.i18nc("@title:window", "Manually added Repetier instance")
 
@@ -697,7 +725,7 @@ Cura.MachineAction
             httpsCheckbox.checked = useHttps;
             userNameText = userName;
             passwordText = password;
-            repidText = repetierid;            
+            selectPrinter(repetierid);
             manualPrinterDialog.show();
         }
 
@@ -847,28 +875,7 @@ Cura.MachineAction
                     {
                         id: comboPrinters                        
                     }
-                    currentIndex:
-                    {
-                        var currentValue = comboPrinters[currentIndex]
-                        var index = 0
-                        for(var i = 0; i < comboPrinters.length; i++)
-                        {
-                            if ( typeof comboPrinters.get(i).key != undefined )
-                                if(comboPrinters.get(i).key == currentValue) {
-                                    index = i
-                                    break
-                            }
-                        }
-                        return index
-                    }
-                    onCurrentIndexChanged:
-                        {
-						if (comboPrinters.get(currentIndex) != undefined)
-							if ( typeof comboPrinters.get(currentIndex).key != undefined )
-								{
-								currentIndex = find(comboPrinters.get(currentIndex).key);								
-								}
-                        }
+                    currentIndex: -1
                     textRole: "label"
                     editable: false
                     id: repid

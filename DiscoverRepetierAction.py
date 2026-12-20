@@ -17,7 +17,7 @@ from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import QMessageBox
 from PyQt6.QtNetwork import QNetworkRequest, QNetworkAccessManager, QNetworkReply, QSslConfiguration, QSslSocket
 from .RepetierOutputDevicePlugin import RepetierOutputDevicePlugin
-from .RepetierOutputDevice import RepetierOutputDevice
+from .RepetierOutputDevice import RepetierOutputDevice, disableCookies
 
 QNetworkAccessManagerOperations = QNetworkAccessManager.Operation
 QNetworkRequestKnownHeaders = QNetworkRequest.KnownHeaders
@@ -47,6 +47,8 @@ class DiscoverRepetierAction(MachineAction):
         #   QNetwork manager needs to be created in advance. If we don't it can happen that it doesn't correctly
         #   hook itself into the event loop, which results in events never being fired / done.
         self._network_manager = QNetworkAccessManager()
+        # Never send Repetier's anonymous session cookie back: it overrides the API key (HTTP 203).
+        disableCookies(self._network_manager)
         self._network_manager.finished.connect(self._onRequestFinished)
         self._printers = [""]
         self._is_fetching_printers = False
@@ -54,6 +56,9 @@ class DiscoverRepetierAction(MachineAction):
         self._printerlist_reply = None
         self._groupslist_reply = None
         self._settings_reply = None
+        # URL of the getPrinterConfig check currently in flight; replies for any other URL
+        # (e.g. a slow answer from a previously tested, offline printer) are ignored.
+        self._settings_url = ""
 
         self._instance_supports_appkeys = False
         self._appkey_reply = None # type: Optional[QNetworkReply]
@@ -322,6 +327,9 @@ class DiscoverRepetierAction(MachineAction):
     def testApiKey(self,instance_id: str, base_url, api_key, basic_auth_username = "", basic_auth_password = "", work_id = "") -> None:
         (instance, base_url, basic_auth_username, basic_auth_password) = self._getInstanceInfo(instance_id)
         self._instance_responded = False
+        # Clear any error left over from testing another printer/instance; it used to stick
+        # for the rest of the session, so one offline printer blocked every other printer.
+        self._instance_in_error = False
         self._instance_api_key_accepted = False
         self._instance_supports_sd = False
         self._instance_webcamflip_y = False
@@ -330,6 +338,9 @@ class DiscoverRepetierAction(MachineAction):
         self._instance_webcamrot270 = False
         self._instance_supports_camera = False
         self.selectedInstanceSettingsChanged.emit()
+        # Forget the old URL *before* aborting: abort() emits finished synchronously, and the
+        # cancelled reply must be treated as stale rather than reported as a connection error.
+        self._settings_url = ""
         if self._settings_reply:
             if self._settings_reply.isRunning():
                 self._settings_reply.abort()
@@ -342,9 +353,13 @@ class DiscoverRepetierAction(MachineAction):
             settings_request = QNetworkRequest(url)
             settings_request.setRawHeader("x-api-key".encode(), api_key.encode())
             settings_request.setRawHeader("User-Agent".encode(), self._user_agent)
+            # Fail fast instead of hanging ~30s when the instance is unreachable or the
+            # HTTP/HTTPS setting does not match the server.
+            settings_request.setTransferTimeout(10000)
             if basic_auth_username and basic_auth_password:
                 data = base64.b64encode(("%s:%s" % (basic_auth_username, basic_auth_password)).encode()).decode("utf-8")
                 settings_request.setRawHeader("Authorization".encode(), ("Basic %s" % data).encode())
+            self._settings_url = url.toString()
             self._settings_reply = self._network_manager.get(settings_request)
             self._settings_instance = instance
             self.getModelGroups(base_url,work_id,api_key)
@@ -510,16 +525,28 @@ class DiscoverRepetierAction(MachineAction):
             self._is_fetching_printers = False
             self.isFetchingPrintersChanged.emit()
 
-        if reply.error() == QNetworkReplyNetworkErrors.TimeoutError:
-#        if reply.error() == QNetworkReply.TimeoutError:
-            QMessageBox.warning(None,'Connection Timeout','Connection Timeout')
+        reply_url = reply.url().toString()
+        is_settings_check = "getPrinterConfig" in reply_url
+        if is_settings_check and reply_url != self._settings_url:
+            # Answer to an earlier check (another printer, or an older key) that finished late.
+            # Letting it through would overwrite the result for the printer being configured now.
+            Logger.log("d", "Ignoring stale getPrinterConfig reply: %s", reply_url)
             return
+
 #        http_status_code = reply.attribute(QNetworkRequest.HttpStatusCodeAttribute)
         http_status_code = reply.attribute(QNetworkRequestAttributes.HttpStatusCodeAttribute)
-        if not http_status_code:
-            #QMessageBox.warning(None,'Connection Attempt2',http_status_code)
-            # Received no or empty reply
-            Logger.log("d","Received no or empty reply")
+        if reply.error() == QNetworkReplyNetworkErrors.TimeoutError or not http_status_code:
+            # Timeout, connection refused, host unreachable, or aborted. Previously a timeout
+            # popped a modal box and left the dialog stuck; now only the current check reports it.
+            Logger.log("w", "No HTTP reply from Repetier for %s (error %s)", reply_url, reply.error())
+            # Replies we aborted ourselves were already filtered out as stale above, so anything
+            # reaching here (including a transfer timeout) is a real failure of the current check.
+            if is_settings_check:
+                self._settings_reply = None
+                self._instance_api_key_accepted = False
+                self._instance_in_error = True
+                self._instance_responded = True
+                self.selectedInstanceSettingsChanged.emit()
             return
 
 #        if reply.operation() == QNetworkAccessManager.GetOperation:
@@ -573,9 +600,6 @@ class DiscoverRepetierAction(MachineAction):
 
             if "getPrinterConfig" in reply.url().toString():  # Repetier settings dump from getPrinterConfig:            
                 if http_status_code == 200:
-                    Logger.log("d", "API key accepted by Repetier.")
-                    self._instance_api_key_accepted = True
-
                     try:
                         json_data = json.loads(bytes(reply.readAll()).decode("utf-8"))
                         Logger.log("d",reply.url().toString())
@@ -583,6 +607,18 @@ class DiscoverRepetierAction(MachineAction):
                     except json.decoder.JSONDecodeError:
                         Logger.log("w", "Received invalid JSON from Repetier instance.")
                         json_data = {}
+                    if not isinstance(json_data, dict):
+                        json_data = {}
+
+                    # Repetier-Server 2.x answers a key that lacks permission for this printer
+                    # with HTTP 200 and {"permissionDenied": true}, not with an error status.
+                    if json_data.get("permissionDenied"):
+                        Logger.log("d", "Repetier denied the API key for %s.", reply_url)
+                        self._instance_api_key_accepted = False
+                        json_data = {}
+                    else:
+                        Logger.log("d", "API key accepted by Repetier.")
+                        self._instance_api_key_accepted = True
 
                     if "general" in json_data and "sdcard" in json_data["general"]:
                         self._instance_supports_sd = json_data["general"]["sdcard"]
@@ -613,11 +649,20 @@ class DiscoverRepetierAction(MachineAction):
                                 Logger.log("d", "DiscoverRepetierAction: stream_url: %s",stream_url)
                                 if stream_url: #not empty string or None
                                     self._instance_supports_camera = True
-                elif http_status_code == 401:
-                    Logger.log("d", "Invalid API key for Repetier.")
+                elif http_status_code in (401, 203):
+                    # Older servers send 401 for a bad key; Repetier-Server 2.x sends 203
+                    # ("requires a user session with adequate permissions").
+                    Logger.log("d", "Invalid API key for Repetier (HTTP %s).", http_status_code)
+                    self._instance_api_key_accepted = False
+                    # A rejected key is not the same as Repetier being unreachable: leave
+                    # in_error clear so the dialog says "The API key is not valid".
+                    self._instance_in_error = False
+                else:
+                    Logger.log("w", "Unexpected HTTP %s from Repetier for %s", http_status_code, reply_url)
                     self._instance_api_key_accepted = False
                     self._instance_in_error = True
 
+                self._settings_reply = None
                 self._instance_responded = True
                 self.selectedInstanceSettingsChanged.emit()
 
